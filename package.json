@@ -26,13 +26,13 @@
   ],
   "license": "MIT",
   "author": "AranOvO",
-  "homepage": "https://github.com/AranOvO/Aran-s#readme",
+  "homepage": "https://github.com/AranOvO/cortico-world-webai#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/AranOvO/Aran-s.git"
+    "url": "git+https://github.com/AranOvO/cortico-world-webai.git"
   },
   "bugs": {
-    "url": "https://github.com/AranOvO/Aran-s/issues"
+    "url": "https://github.com/AranOvO/cortico-world-webai/issues"
   },
   "engines": {
     "node": ">=22"
