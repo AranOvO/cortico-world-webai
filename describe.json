@@ -1,0 +1,52 @@
+{
+  "tools": [
+    {
+      "name": "webai_ask",
+      "description": "把一个问题交给网页端 AI（DeepSeek / 豆包 / Kimi 网页版），等它答完再原样拿回来。只在自己答不上来、或者用户给的图看不准时用；reason 写清为什么问。图片给本地绝对路径。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "question": {
+            "type": "string",
+            "description": "要问的话，写完整并带上背景，网页端拿不到你们的聊天上下文。"
+          },
+          "reason": {
+            "type": "string",
+            "description": "为什么需要外援：卡在哪、图里哪部分看不懂。"
+          },
+          "site": {
+            "type": "string",
+            "enum": ["deepseek", "doubao", "kimi", "chatgpt", "gemini"],
+            "description": "用哪个站点，默认按配置里的默认站点。"
+          },
+          "images": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "一起发过去的图片，本地绝对路径，最多 4 张。"
+          }
+        },
+        "required": ["question"]
+      },
+      "tags": ["read"],
+      "summary": {
+        "zh": "去网页端 AI 问一句，把答案拿回来。",
+        "en": "Asks a web AI one question and brings the answer back."
+      }
+    },
+    {
+      "name": "webai_sites",
+      "description": "看外援能用哪些站点、哪些已登录、默认问哪个。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      },
+      "tags": ["read"],
+      "summary": {
+        "zh": "看外援各站点的登录状态。",
+        "en": "Lists web AI sites and their sign-in state."
+      }
+    }
+  ]
+}

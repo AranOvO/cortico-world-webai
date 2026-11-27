@@ -1,0 +1,528 @@
+/**
+ * 外援（webai）— 让桌宠在答不上来、或者用户丢了张图它看不懂的时候，
+ * 开一个专属 Edge 窗口去问网页端 AI，再把答案拿回来。
+ *
+ * 契约：cortico.kind = "world"，api 6。写法照 cortico-world-shell / cortico-world-image。
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { Engine } from './engine.js';
+import { SITES, SITE_IDS } from './sites.js';
+import * as ds from './deepseek.js';
+
+const ID = 'webai';
+const DEFAULTS = {
+  enabled: false,
+  defaultSite: 'deepseek',
+  headless: true,
+  browserPort: 9411,
+  askTimeoutSec: 150,
+  maxHistory: 60,
+};
+
+const SITE_LIST = SITE_IDS.filter((id) => SITES[id].enabled !== false);
+
+const zh = {
+  label: '外援',
+  lamp: '浏览器',
+  badgeLive: '可用站点',
+  badgeDefault: '默认站点',
+  panelTitle: '外援',
+  panelDesc: '选站点、登录、试问一句。登录状态存在专属 Edge 配置目录里，重启也还在。',
+  promptDocTitle: '外援可用性',
+  promptDocDesc: '什么时候该问网页端 AI。',
+};
+
+const en = {
+  label: 'Backup AI',
+  lamp: 'Browser',
+  badgeLive: 'Signed-in sites',
+  badgeDefault: 'Default site',
+  panelTitle: 'Backup AI',
+  panelDesc: 'Pick a site, sign in, try a question. Sessions live in a dedicated Edge profile.',
+  promptDocTitle: 'Backup AI status',
+  promptDocDesc: 'When to ask a web AI.',
+};
+
+export class WebAiWorld {
+  constructor(ctx) {
+    this.id = ID;
+    this.ctx = ctx;
+    this.cfg = ctx?.cfg ?? {};
+    this.engine = null;
+    this.queue = Promise.resolve();
+    this.lastError = null;
+    this.historyFile = ctx?.dataDir ? path.join(ctx.dataDir, 'history.json') : null;
+    this.history = this.#loadHistory();
+  }
+
+  /* ---------- 配置 ---------- */
+
+  #raw(key) {
+    const v = this.cfg?.[key];
+    return v === undefined || v === null ? DEFAULTS[key] : v;
+  }
+
+  #str(key) {
+    const v = this.#raw(key);
+    const s = typeof v === 'string' ? v.trim() : '';
+    return s || String(DEFAULTS[key] ?? '');
+  }
+
+  #bool(key) {
+    const v = this.#raw(key);
+    return typeof v === 'boolean' ? v : Boolean(DEFAULTS[key]);
+  }
+
+  #num(key, min, max) {
+    const n = Number(this.#raw(key));
+    if (!Number.isFinite(n)) return Number(DEFAULTS[key]) || min;
+    return Math.min(Math.max(Math.round(n), min), max);
+  }
+
+  get enabled() {
+    return this.#bool('enabled');
+  }
+
+  siteId(id) {
+    const want = String(id || '').trim();
+    if (want && SITE_LIST.includes(want)) return want;
+    const fallback = this.#str('defaultSite');
+    return SITE_LIST.includes(fallback) ? fallback : SITE_LIST[0];
+  }
+
+  /* ---------- 生命周期 ---------- */
+
+  async start() {}
+
+  async stop() {
+    if (this.engine) {
+      await this.engine.shutdown().catch(() => {});
+      this.engine = null;
+    }
+  }
+
+  envPromptVars() {
+    return null;
+  }
+
+  #engine() {
+    if (this.engine) return this.engine;
+    const profileDir = path.join(this.ctx?.dataDir || process.cwd(), 'edge-profile');
+    fs.mkdirSync(profileDir, { recursive: true });
+    this.engine = new Engine({
+      profileDir,
+      port: this.#num('browserPort', 1024, 65535),
+      headless: this.#bool('headless'),
+      log: (m) => this.#log(m),
+    });
+    return this.engine;
+  }
+
+  #log(msg) {
+    try {
+      this.ctx?.log?.info?.(`[webai] ${msg}`);
+    } catch {}
+    try {
+      const file = path.join(this.ctx.dataDir, 'webai.log');
+      const st = fs.statSync(file, { throwIfNoEntry: false });
+      if (!st || st.size < 512 * 1024) fs.appendFileSync(file, `${new Date().toISOString()} ${msg}\n`);
+    } catch {}
+  }
+
+  /* ---------- 历史 ---------- */
+
+  #loadHistory() {
+    if (!this.historyFile) return [];
+    try {
+      const raw = fs.readFileSync(this.historyFile, 'utf8');
+      const list = JSON.parse(raw);
+      return Array.isArray(list) ? list.slice(-200) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  #saveHistory() {
+    if (!this.historyFile) return;
+    try {
+      fs.mkdirSync(path.dirname(this.historyFile), { recursive: true });
+      const keep = this.#num('maxHistory', 5, 200);
+      this.history = this.history.slice(-keep);
+      fs.writeFileSync(this.historyFile, JSON.stringify(this.history, null, 2), 'utf8');
+    } catch {}
+  }
+
+  /* ---------- 提问 ---------- */
+
+  ask(site, question, images, extra) {
+    const run = () => this.#askNow(site, question, images, extra);
+    const next = this.queue.then(run, run);
+    this.queue = next.catch(() => {});
+    return next;
+  }
+
+  async #askNow(siteId, question, images = [], extra = {}) {
+    const id = this.siteId(siteId);
+    const site = SITES[id];
+    const timeoutMs = this.#num('askTimeoutSec', 20, 600) * 1000;
+    const started = Date.now();
+    try {
+      const result = site.api
+        ? await this.#askApi(id, question, Array.isArray(images) ? images : [], timeoutMs, extra)
+        : await this.#engine().ask(id, {
+            question,
+            images: Array.isArray(images) ? images : [],
+            timeoutMs,
+            onEvent: extra.onEvent,
+          });
+      this.lastError = null;
+      this.history.push({
+        at: new Date().toISOString(),
+        site: id,
+        siteName: site.name,
+        question: String(question).slice(0, 500),
+        answer: result.text.slice(0, 2000),
+        seconds: result.seconds,
+        reason: extra.reason ? String(extra.reason).slice(0, 300) : '',
+        ok: true,
+      });
+      this.#saveHistory();
+      return result;
+    } catch (e) {
+      this.lastError = { at: new Date().toISOString(), site: id, message: e.message, code: e.code || '' };
+      this.history.push({
+        at: new Date().toISOString(),
+        site: id,
+        siteName: site.name,
+        question: String(question).slice(0, 500),
+        answer: '',
+        seconds: Math.round((Date.now() - started) / 100) / 10,
+        reason: extra.reason ? String(extra.reason).slice(0, 300) : '',
+        ok: false,
+        error: e.message,
+      });
+      this.#saveHistory();
+      throw e;
+    }
+  }
+
+  /* ---------- DeepSeek 内部接口（比点页面稳） ---------- */
+
+  #stateFile() {
+    return path.join(this.ctx?.dataDir || process.cwd(), 'deepseek-state.json');
+  }
+
+  #dsState() {
+    try {
+      const j = JSON.parse(fs.readFileSync(this.#stateFile(), 'utf8'));
+      const chatSessionId = typeof j.chatSessionId === 'string' ? j.chatSessionId : null;
+      const messageId = typeof j.messageId === 'number' ? j.messageId : null;
+      const at = typeof j.at === 'number' ? j.at : 0;
+      // 超过两小时就换新会话，别让上下文越拖越长（也避免旧会话被删后报错）。
+      if (!chatSessionId || Date.now() - at > 2 * 3600 * 1000) return { chatSessionId: null, messageId: null };
+      return { chatSessionId, messageId };
+    } catch {
+      return { chatSessionId: null, messageId: null };
+    }
+  }
+
+  #dsSave(state) {
+    try {
+      fs.mkdirSync(path.dirname(this.#stateFile()), { recursive: true });
+      fs.writeFileSync(this.#stateFile(), JSON.stringify({ ...state, at: Date.now() }, null, 2), 'utf8');
+    } catch {}
+  }
+
+  #dsForget() {
+    try {
+      fs.rmSync(this.#stateFile(), { force: true });
+    } catch {}
+  }
+
+  async #askApi(siteId, question, images, timeoutMs, extra) {
+    const engine = this.#engine();
+    await engine.ensure({ headless: true });
+    const tab = await engine.tabFor(siteId);
+    const auth = await ds.readAuth(engine, tab);
+    auth.wasmUrl = await ds.fetchWasmUrl(tab).catch(() => ds.DEFAULT_WASM);
+    const refIds = [];
+    for (const p of images.slice(0, 4)) {
+      try {
+        const buf = fs.readFileSync(p);
+        const ext = path.extname(p).toLowerCase();
+        const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png';
+        refIds.push(await ds.uploadImage(auth, { buffer: buf, mime, name: path.basename(p) }));
+      } catch (e) {
+        this.#log(`图片没传上去（${p}）：${e.message}`);
+      }
+    }
+    const state = this.#dsState();
+    const t0 = Date.now();
+    const r = await ds.ask(auth, {
+      prompt: question,
+      chatSessionId: state.chatSessionId,
+      parentMessageId: state.messageId,
+      images: refIds,
+      timeoutMs,
+      onEvent: extra.onEvent,
+    });
+    this.#dsSave({ chatSessionId: r.chatSessionId, messageId: r.messageId ?? state.messageId ?? null });
+    this.#log(`deepseek 直连 ok：${Date.now() - t0}ms，会话 ${r.chatSessionId}，图 ${refIds.length}`);
+    return {
+      site: siteId,
+      name: 'DeepSeek 网页版',
+      text: r.text,
+      think: r.think,
+      seconds: Math.round((Date.now() - t0) / 100) / 10,
+    };
+  }
+
+  async sites({ probe = false } = {}) {
+    const engine = this.#engine();
+    let alive = engine.browser ? await engine.browser.alive() : false;
+    if (!alive && probe) {
+      // 面板打开时真去看一眼：把浏览器拽起来，才好回答「哪几个登录了」。
+      await engine.ensure().catch((e) => this.#log(`起浏览器失败：${e.message}`));
+      alive = engine.browser ? await engine.browser.alive() : false;
+    }
+    const out = [];
+    try {
+      // 并行探：每个站点各自开一次性探针标签，慢站点（网络不通）不会拖住整张表。
+      const rows = await Promise.all(
+        SITE_LIST.map(async (id) => {
+          const site = SITES[id];
+          if (!alive) return { id, name: site.name, loggedIn: null, why: '浏览器没开' };
+          try {
+            return await engine.status(id);
+          } catch (e) {
+            return { id, name: site.name, loggedIn: null, why: `查不了：${e && e.message ? e.message : e}` };
+          }
+        }),
+      );
+      out.push(...rows);
+    } finally {
+      await engine.closeProbe().catch(() => {});
+    }
+    return out;
+  }
+
+  /* ---------- 工具 ---------- */
+
+  tools() {
+    if (!this.enabled) return [];
+    return [
+      {
+        name: 'webai_ask',
+        description: [
+          '把一个问题转给网页端 AI（DeepSeek / 豆包 / Kimi 的网页版），等它回答完再把答案原样拿回来。',
+          '只在你自己答不上来、或者用户给的图你读不准的时候用：先在心里过一遍「我真不会吗」，不要拿常识题去骚扰外援。',
+          '调用时把 reason 写清楚：为什么问、你卡在哪。图片给本地绝对路径，会替你上传到那个站点的对话框。',
+          '它是网页自动化，可能慢（十几秒到两分钟）也会因为没登录而失败；失败了就把「需要登录」照实告诉用户，别编答案。',
+        ].join(' '),
+        tags: ['read'],
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            question: { type: 'string', description: '要问的话。写完整、带上背景，网页端拿不到你们的聊天上下文。' },
+            reason: { type: 'string', description: '为什么需要外援：你卡在哪、用户的图你看不懂什么。' },
+            site: { type: 'string', enum: SITE_LIST, description: `用哪个站点，默认 ${this.#str('defaultSite')}。` },
+            images: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '要一起发过去的图片，本地绝对路径，最多 4 张。',
+            },
+          },
+          required: ['question'],
+        },
+        handler: async (args) => {
+          const question = typeof args?.question === 'string' ? args.question.trim() : '';
+          if (!question) return { text: '没有给问题。', failed: true };
+          if (question.length > 4000) return { text: '问题太长了（超过 4000 字），拆小一点再问。', failed: true };
+          const images = (Array.isArray(args?.images) ? args.images : [])
+            .filter((p) => typeof p === 'string' && p.trim())
+            .slice(0, 4)
+            .map((p) => p.trim());
+          try {
+            const r = await this.ask(args?.site, question, images, { reason: args?.reason });
+            return `[外援·${r.name}] ${r.seconds} 秒\n${r.text}`;
+          } catch (e) {
+            const needLogin = e.code === 'NEEDS_LOGIN';
+            const hint = needLogin
+              ? `\n\n这个站点还没登录。告诉用户：在 Coopanion「外援」页面点「登录」，扫一下码就行，登录状态会一直留着。`
+              : '';
+            return { text: `外援没问成：${e.message}${hint}`, failed: true };
+          }
+        },
+      },
+      {
+        name: 'webai_sites',
+        description:
+          '看外援现在能用哪些站点、哪些已经登录、默认问哪个。问外援之前或用户问「外援能用吗」时看一眼，别拿没登录的站点去撞。',
+        tags: ['read'],
+        parameters: { type: 'object', additionalProperties: false, properties: {} },
+        handler: async () => {
+          const list = await this.sites().catch((e) => [{ id: '-', name: '-', why: e.message }]);
+          const lines = list.map((s) => {
+            const state = s.loggedIn === true ? '已登录' : s.loggedIn === false ? '没登录' : '说不准';
+            return `- ${s.name}（${s.id}）：${state}${s.why ? `，${s.why}` : ''}`;
+          });
+          return [`默认站点：${this.siteId() === this.#str('defaultSite') ? this.#str('defaultSite') : this.siteId()}`, ...lines].join('\n');
+        },
+      },
+    ];
+  }
+
+  /* ---------- 界面 ---------- */
+
+  webUi(language = 'zh') {
+    const t = language === 'en' ? en : zh;
+    const lastError = this.lastError;
+    return {
+      label: t.label,
+      lamps: [
+        {
+          label: t.lamp,
+          state: this.engine?.browser ? 'online' : 'offline',
+          hint: this.engine?.browser ? '专属 Edge 已启动' : '还没启动，第一次用的时候自动开',
+        },
+      ],
+      badges: [
+        { label: t.badgeLive, value: String(SITE_LIST.length), tone: 'off' },
+        { label: t.badgeDefault, value: SITES[this.siteId()].name, tone: 'on' },
+      ],
+      panels: [
+        { id: 'console', title: t.panelTitle, description: t.panelDesc, getMethods: ['state', 'history'] },
+      ],
+      config: [this.#configGroup(language)],
+      invoke: (panel, method, args) => this.invoke(panel, method, args),
+    };
+  }
+
+  #configGroup(language) {
+    const isEn = language === 'en';
+    return {
+      id: `world:${ID}`,
+      owner: `world:${ID}`,
+      schema: {
+        type: 'object',
+        title: isEn ? 'Backup AI' : '外援',
+        properties: {
+          [`worlds.${ID}.enabled`]: {
+            type: 'boolean',
+            title: isEn ? 'Enable' : '启用',
+            description: isEn ? 'Give the pet the webai_ask tool.' : '把 webai_ask 工具交给桌宠。',
+            'x-hot': true,
+          },
+          [`worlds.${ID}.defaultSite`]: {
+            type: 'string',
+            title: isEn ? 'Default site' : '默认站点',
+            description: isEn ? 'Used when the pet does not name one.' : '桌宠没指定站点时问哪个。',
+            enum: SITE_LIST,
+            'x-hot': true,
+          },
+          [`worlds.${ID}.headless`]: {
+            type: 'boolean',
+            title: isEn ? 'Silent window' : '后台窗口',
+            description: isEn
+              ? 'Ask with an invisible browser. Turning it off lets you watch what it does.'
+              : '提问时不开窗口。关掉就能看见它到底在页面上点哪儿。',
+            'x-hot': true,
+          },
+          [`worlds.${ID}.browserPort`]: {
+            type: 'integer',
+            title: isEn ? 'Debug port' : '调试端口',
+            description: isEn ? 'Local CDP port for the dedicated Edge.' : '专属 Edge 的本地调试端口，冲突时换一个。',
+            minimum: 1024,
+            maximum: 65535,
+            'x-hot': true,
+          },
+          [`worlds.${ID}.askTimeoutSec`]: {
+            type: 'integer',
+            title: isEn ? 'Timeout' : '等待上限',
+            description: isEn ? 'Stop waiting for an answer after this many seconds.' : '等多久还没答完就不再等了。',
+            minimum: 20,
+            maximum: 600,
+            'x-suffix': 's',
+            'x-hot': true,
+          },
+        },
+      },
+    };
+  }
+
+  async invoke(panel, method, args = []) {
+    const list = Array.isArray(args) ? args : [args];
+    if (panel !== 'console') throw new Error(`未知面板：${panel}`);
+    switch (method) {
+      case 'state':
+        return this.#state();
+      case 'sites': {
+        const sites = await this.sites({ probe: true });
+        return { sites, defaultSite: this.siteId(), enabled: this.enabled };
+      }
+      case 'login': {
+        const id = this.siteId(list[0]);
+        const r = await this.#engine().openLogin(id);
+        return { ok: true, ...r, why: '窗口已经打开，登完直接关掉这个页面就行' };
+      }
+      case 'logout': {
+        const id = this.siteId(list[0]);
+        const r = await this.#engine().logout(id);
+        if (id === 'deepseek') this.#dsForget();
+        return { ok: true, ...r };
+      }
+      case 'setDefault': {
+        const id = this.siteId(list[0]);
+        await this.ctx?.persist?.({ [`worlds.${ID}.defaultSite`]: id });
+        return { ok: true, defaultSite: id };
+      }
+      case 'ask': {
+        const id = this.siteId(list[0]);
+        const question = String(list[1] || '').trim();
+        if (!question) throw new Error('问题是空的');
+        const r = await this.ask(id, question, [], { reason: '面板里手动试问' });
+        return r;
+      }
+      case 'history':
+        return { items: this.history.slice(-40).reverse() };
+      case 'clearHistory':
+        this.history = [];
+        this.#saveHistory();
+        return { ok: true };
+      case 'closeBrowser': {
+        await this.stop();
+        return { ok: true };
+      }
+      case 'selftest': {
+        const sites = await this.sites();
+        return { ok: true, sites, lastError: this.lastError };
+      }
+      default:
+        throw new Error(`未知面板方法：console.${method}`);
+    }
+  }
+
+  #state() {
+    return {
+      enabled: this.enabled,
+      defaultSite: this.siteId(),
+      headless: this.#bool('headless'),
+      browserOpen: Boolean(this.engine?.browser),
+      timeoutSec: this.#num('askTimeoutSec', 20, 600),
+      sites: SITE_LIST.map((id) => ({ id, name: SITES[id].name })),
+      lastError: this.lastError,
+      historyCount: this.history.length,
+    };
+  }
+}
+
+export const WEBAI = {
+  id: ID,
+  label: zh.label,
+  defaults: () => ({ ...DEFAULTS }),
+  create: (ctx) => new WebAiWorld(ctx),
+};
+
+export default WEBAI;

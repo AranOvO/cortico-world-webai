@@ -1,0 +1,68 @@
+{
+  "name": "cortico-world-webai",
+  "version": "0.1.4",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src",
+    "dist",
+    "describe.json",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "description": "外援：让桌宠在拿不准或需要识图时，去网页端 AI（DeepSeek / 豆包 / Kimi / 自定义）问一句，再把答案带回来。",
+  "keywords": [
+    "cortico-world",
+    "cortico",
+    "coopanion",
+    "webai",
+    "deepseek",
+    "doubao",
+    "kimi"
+  ],
+  "license": "MIT",
+  "author": "AranOvO",
+  "homepage": "https://github.com/AranOvO/Aran-s#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/AranOvO/Aran-s.git"
+  },
+  "bugs": {
+    "url": "https://github.com/AranOvO/Aran-s/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "os": [
+    "win32"
+  ],
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "外援",
+    "webUiClient": "dist/webui.js",
+    "describe": "describe.json",
+    "tags": [
+      "internet",
+      "browser",
+      "unofficial-api",
+      "experimental",
+      "injection-risk",
+      "sensitive-data"
+    ],
+    "locales": {
+      "zh": {
+        "displayName": "外援",
+        "description": "拿不准、或者需要看图的时候，去网页端 AI 问一句，把答案带回来。默认 DeepSeek 网页版，可换豆包、Kimi 或自定义站点；登录状态在本页看，点「登录」弹出窗口扫码或收验证码。"
+      },
+      "en": {
+        "displayName": "Web AI Backup",
+        "description": "Ask a web AI (DeepSeek / Doubao / Kimi / custom) when she is unsure or needs to read an image, then bring the answer back. Log in from this page."
+      }
+    }
+  }
+}

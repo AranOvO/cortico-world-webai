@@ -1,0 +1,11 @@
+node_modules/
+*.log
+*.tgz
+.DS_Store
+Thumbs.db
+.env
+.env.*
+tmp/
+webai.log
+deepseek-state.json
+edge-profile/
