@@ -414,18 +414,40 @@ export class WebAiWorld {
     }
   }
 
-  async sites({ probe = false } = {}) {
+  /* ---------- 登录状态：只读缓存，刷新时才真查 ---------- */
+
+  #sitesFile() {
+    return path.join(this.ctx?.dataDir || process.cwd(), 'sites-status.json');
+  }
+
+  /** 上次检查的结果。没查过就返回一排「还没查」，不启动浏览器。 */
+  #sitesCached() {
+    try {
+      const j = JSON.parse(fs.readFileSync(this.#sitesFile(), 'utf8'));
+      if (j && Array.isArray(j.sites) && j.sites.length) return j;
+    } catch {}
+    return {
+      at: null,
+      sites: SITE_LIST.map((id) => ({
+        id,
+        name: SITES[id].name,
+        loggedIn: null,
+        why: '还没查过，点刷新查一次',
+      })),
+    };
+  }
+
+  /** 真去查一遍（会起浏览器），查完写缓存。只有「刷新」按钮和登录后才会走到这里。 */
+  async #sitesProbe() {
     const engine = this.#engine();
     let alive = engine.browser ? await engine.browser.alive() : false;
-    if (!alive && probe) {
-      // 面板打开时真去看一眼：把浏览器拽起来，才好回答「哪几个登录了」。
+    if (!alive) {
       await engine.ensure().catch((e) => this.#log(`起浏览器失败：${e.message}`));
       alive = engine.browser ? await engine.browser.alive() : false;
     }
-    const out = [];
+    let rows;
     try {
-      // 并行探：每个站点各自开一次性探针标签，慢站点（网络不通）不会拖住整张表。
-      const rows = await Promise.all(
+      rows = await Promise.all(
         SITE_LIST.map(async (id) => {
           const site = SITES[id];
           if (!alive) return { id, name: site.name, loggedIn: null, why: '浏览器没开' };
@@ -436,14 +458,24 @@ export class WebAiWorld {
           }
         }),
       );
-      out.push(...rows);
     } finally {
       await engine.closeProbe().catch(() => {});
+    }
+    const out = { at: new Date().toISOString(), sites: rows };
+    try {
+      fs.mkdirSync(path.dirname(this.#sitesFile()), { recursive: true });
+      fs.writeFileSync(this.#sitesFile(), JSON.stringify(out, null, 2), 'utf8');
+    } catch (e) {
+      this.#log(`登录状态存不下来：${e.message}`);
     }
     return out;
   }
 
-  /* ---------- 工具 ---------- */
+  async sites() {
+    return this.#sitesCached();
+  }
+
+  /* ---------- 工具 ---------- */  /* ---------- 工具 ---------- */
 
   tools() {
     if (!this.enabled) return [];
@@ -625,8 +657,13 @@ export class WebAiWorld {
       case 'state':
         return this.#state();
       case 'sites': {
-        const sites = await this.sites({ probe: true });
-        return { sites, defaultSite: this.siteId(), enabled: this.enabled };
+        // 打开面板只读上次结果，不探测。
+        const cached = this.#sitesCached();
+        return { sites: cached.sites, at: cached.at, defaultSite: this.siteId(), enabled: this.enabled };
+      }
+      case 'refresh': {
+        const probed = await this.#sitesProbe();
+        return { sites: probed.sites, at: probed.at, defaultSite: this.siteId(), enabled: this.enabled };
       }
       case 'login': {
         const id = this.siteId(list[0]);
@@ -682,6 +719,7 @@ export class WebAiWorld {
       idleSec: this.#num('idleShutdownSec', 0, 3600),
       cacheMinutes: this.#num('cacheMinutes', 0, 1440),
       autoFallback: this.#bool('autoFallback'),
+      sitesCheckedAt: this.#sitesCached().at,
       sites: SITE_LIST.map((id) => ({ id, name: SITES[id].name })),
       lastError: this.lastError,
       historyCount: this.history.length,

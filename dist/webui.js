@@ -217,12 +217,13 @@ export function consolePanel(ctx) {
       renderStats();
       renderSites();
       renderSelect();
-      say(tx.probing);
       const sw = await ctx.invoke('sites', []);
       if (Array.isArray(sw?.sites) && sw.sites.length) state.sites = sw.sites;
+      state.at = sw?.at || null;
       renderStats();
       renderSites();
       renderSelect();
+      say(state.at ? `上次检查：${new Date(state.at).toLocaleString()}` : '');
       if (!state.enabled) say(tx.needEnabled, 'bad');
       else if (s?.lastError) say(`上次失败：${s.lastError.message}`, 'bad');
       else say('');
@@ -252,7 +253,24 @@ export function consolePanel(ctx) {
     }
   };
 
-  refreshBtn.addEventListener('click', () => void loadState());
+  const doRefresh = async () => {
+    refreshBtn.disabled = true;
+    say(tx.probing);
+    try {
+      const sw = await ctx.invoke('refresh', []);
+      if (Array.isArray(sw?.sites) && sw.sites.length) state.sites = sw.sites;
+      state.at = sw?.at || null;
+      renderStats();
+      renderSites();
+      say(state.at ? `上次检查：${new Date(state.at).toLocaleString()}` : '');
+    } catch (err) {
+      say(String(err && err.message ? err.message : err), 'bad');
+    } finally {
+      refreshBtn.disabled = false;
+    }
+  };
+
+  refreshBtn.addEventListener('click', () => void doRefresh());
   closeBtn.addEventListener('click', () => void run(() => ctx.invoke('closeBrowser', []), 'ok', true));
   askBtn.addEventListener('click', async () => {
     const question = askInput.value.trim();
