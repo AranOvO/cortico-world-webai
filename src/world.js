@@ -4,6 +4,7 @@
  *
  * 契约：cortico.kind = "world"，api 6。写法照 cortico-world-shell / cortico-world-image。
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Engine } from './engine.js';
@@ -18,6 +19,9 @@ const DEFAULTS = {
   browserPort: 9411,
   askTimeoutSec: 150,
   maxHistory: 60,
+  idleShutdownSec: 300,
+  cacheMinutes: 10,
+  autoFallback: true,
 };
 
 const SITE_LIST = SITE_IDS.filter((id) => SITES[id].enabled !== false);
@@ -114,6 +118,7 @@ export class WebAiWorld {
       profileDir,
       port: this.#num('browserPort', 1024, 65535),
       headless: this.#bool('headless'),
+      idleMs: this.#num('idleShutdownSec', 0, 3600) * 1000,
       log: (m) => this.#log(m),
     });
     return this.engine;
@@ -164,50 +169,124 @@ export class WebAiWorld {
 
   async #askNow(siteId, question, images = [], extra = {}) {
     const id = this.siteId(siteId);
-    const site = SITES[id];
-    const timeoutMs = this.#num('askTimeoutSec', 20, 600) * 1000;
+    const q = String(question || "").trim();
+    if (!q) throw new Error("问题是空的");
     const started = Date.now();
+
+    const cached = this.#cacheGet(id, q, images);
+    if (cached) {
+      this.#log(`缓存命中 ${id}：${q.slice(0, 30)}`);
+      return { ...cached, cached: true, seconds: 0 };
+    }
+
+    const order = this.#askOrder(id);
+    let lastErr = null;
+    for (let i = 0; i < order.length; i += 1) {
+      const attempt = order[i];
+      const timeoutMs = i === 0 ? this.#num('askTimeoutSec', 20, 600) * 1000 : 60000;
+      try {
+        const result = await this.#askOne(attempt, q, images, extra, timeoutMs);
+        this.#cachePut(id, q, images, result);
+        this.lastError = null;
+        this.history.push({
+          at: new Date().toISOString(),
+          site: attempt,
+          siteName: SITES[attempt].name,
+          question: q.slice(0, 500),
+          answer: result.text.slice(0, 2000),
+          seconds: result.seconds,
+          reason: extra.reason ? String(extra.reason).slice(0, 300) : '',
+          ok: true,
+          fellBack: attempt !== id,
+        });
+        this.#saveHistory();
+        return attempt === id ? result : { ...result, fellBackFrom: id };
+      } catch (e) {
+        lastErr = e;
+        const more = i < order.length - 1;
+        this.#log(`问 ${attempt} 失败（${e.message}）${more ? "，换下一个站点" : ""}`);
+      }
+    }
+
+    const message = lastErr?.message || '没有站点答上来';
+    this.lastError = { at: new Date().toISOString(), site: id, message, code: lastErr?.code || '' };
+    this.history.push({
+      at: new Date().toISOString(),
+      site: id,
+      siteName: SITES[id].name,
+      question: q.slice(0, 500),
+      answer: '',
+      seconds: Math.round((Date.now() - started) / 100) / 10,
+      reason: extra.reason ? String(extra.reason).slice(0, 300) : '',
+      ok: false,
+      error: message,
+    });
+    this.#saveHistory();
+    throw lastErr instanceof Error ? lastErr : new Error(message);
+  }
+
+  /** 先问指定站点；开了自动回退就按 SITE_LIST 顺序把剩下的也排上。 */
+  #askOrder(id) {
+    if (!this.#bool('autoFallback')) return [id];
+    return [id, ...SITE_LIST.filter((s) => s !== id)];
+  }
+
+  async #askOne(siteId, question, images, extra, timeoutMs) {
+    const site = SITES[siteId];
+    if (site.api) return this.#askApi(siteId, question, images, timeoutMs, extra);
+    return this.#engine().ask(siteId, {
+      question,
+      images,
+      timeoutMs,
+      onEvent: extra.onEvent,
+    });
+  }
+
+  /* ---------- 答案缓存 ---------- */
+
+  #cacheFile() {
+    return path.join(this.ctx?.dataDir || process.cwd(), 'answer-cache.json');
+  }
+
+  #cacheKey(siteId, question, images = []) {
+    const h = crypto.createHash('sha1').update(String(question)).digest('hex').slice(0, 16);
+    return `${siteId}|${images.length}|${h}`;
+  }
+
+  #cacheGet(siteId, question, images) {
+    const minutes = this.#num('cacheMinutes', 0, 1440);
+    if (!minutes) return null;
     try {
-      const result = site.api
-        ? await this.#askApi(id, question, Array.isArray(images) ? images : [], timeoutMs, extra)
-        : await this.#engine().ask(id, {
-            question,
-            images: Array.isArray(images) ? images : [],
-            timeoutMs,
-            onEvent: extra.onEvent,
-          });
-      this.lastError = null;
-      this.history.push({
-        at: new Date().toISOString(),
-        site: id,
-        siteName: site.name,
-        question: String(question).slice(0, 500),
-        answer: result.text.slice(0, 2000),
-        seconds: result.seconds,
-        reason: extra.reason ? String(extra.reason).slice(0, 300) : '',
-        ok: true,
-      });
-      this.#saveHistory();
-      return result;
-    } catch (e) {
-      this.lastError = { at: new Date().toISOString(), site: id, message: e.message, code: e.code || '' };
-      this.history.push({
-        at: new Date().toISOString(),
-        site: id,
-        siteName: site.name,
-        question: String(question).slice(0, 500),
-        answer: '',
-        seconds: Math.round((Date.now() - started) / 100) / 10,
-        reason: extra.reason ? String(extra.reason).slice(0, 300) : '',
-        ok: false,
-        error: e.message,
-      });
-      this.#saveHistory();
-      throw e;
+      const all = JSON.parse(fs.readFileSync(this.#cacheFile(), 'utf8')) || {};
+      const hit = all[this.#cacheKey(siteId, question, images)];
+      if (!hit || Date.now() - Number(hit.ts || 0) > minutes * 60000) return null;
+      return { site: hit.site, name: hit.name, text: hit.text, think: hit.think || '' };
+    } catch {
+      return null;
     }
   }
 
-  /* ---------- DeepSeek 内部接口（比点页面稳） ---------- */
+  #cachePut(siteId, question, images, result) {
+    const minutes = this.#num('cacheMinutes', 0, 1440);
+    if (!minutes) return;
+    try {
+      const file = this.#cacheFile();
+      let all = {};
+      try { all = JSON.parse(fs.readFileSync(file, 'utf8')) || {}; } catch {}
+      const key = this.#cacheKey(siteId, question, images);
+      all[key] = { ts: Date.now(), site: siteId, name: result.name, text: result.text, think: result.think || "" };
+      const keys = Object.keys(all);
+      if (keys.length > 200) for (const k of keys.slice(0, keys.length - 200)) delete all[k];
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(all, null, 2), 'utf8');
+    } catch {}
+  }
+
+  #cacheClear() {
+    try { fs.rmSync(this.#cacheFile(), { force: true }); } catch {}
+  }
+
+  /* ---------- DeepSeek 内部接口（比点页面稳） ---------- */  /* ---------- DeepSeek 内部接口（比点页面稳） ---------- */
 
   #stateFile() {
     return path.join(this.ctx?.dataDir || process.cwd(), 'deepseek-state.json');
@@ -240,18 +319,57 @@ export class WebAiWorld {
     } catch {}
   }
 
-  async #askApi(siteId, question, images, timeoutMs, extra) {
+  /* ---------- DeepSeek 凭证：登录一次，之后纯 HTTP ---------- */
+
+  #authFile() {
+    return path.join(this.ctx?.dataDir || process.cwd(), 'deepseek-auth.json');
+  }
+
+  #loadAuth() {
+    try {
+      const j = JSON.parse(fs.readFileSync(this.#authFile(), 'utf8'));
+      if (!j || !j.token) return null;
+      const at = Number(j.at) || 0;
+      // 七天没用过就当过期：网页端会轮换 token，留着只会白等一次 401。
+      if (!at || Date.now() - at > 7 * 86400000) return null;
+      return j;
+    } catch {
+      return null;
+    }
+  }
+
+  #saveAuth(auth) {
+    try {
+      fs.mkdirSync(path.dirname(this.#authFile()), { recursive: true });
+      fs.writeFileSync(this.#authFile(), JSON.stringify({ ...auth, at: Date.now() }, null, 2), 'utf8');
+    } catch (e) {
+      this.#log(`凭证存不下来：${e.message}`);
+    }
+  }
+
+  #authForget() {
+    try { fs.rmSync(this.#authFile(), { force: true }); } catch {}
+  }
+
+  /** 起一次浏览器，把登录态从页面里读出来存下（只在没凭证或凭证失效时用）。 */
+  async #authViaBrowser(siteId) {
     const engine = this.#engine();
     await engine.ensure({ headless: true });
     const tab = await engine.tabFor(siteId);
     const auth = await ds.readAuth(engine, tab);
     auth.wasmUrl = await ds.fetchWasmUrl(tab).catch(() => ds.DEFAULT_WASM);
+    this.#saveAuth(auth);
+    this.#log('从浏览器取了 DeepSeek 凭证，之后走 HTTP');
+    return auth;
+  }
+
+  async #dsAsk(auth, question, images, timeoutMs, extra) {
     const refIds = [];
     for (const p of images.slice(0, 4)) {
       try {
         const buf = fs.readFileSync(p);
         const ext = path.extname(p).toLowerCase();
-        const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg' : ext === '.webp' ? 'image/webp' : 'image/png';
+        const mime = ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : ext === ".webp" ? "image/webp" : "image/png";
         refIds.push(await ds.uploadImage(auth, { buffer: buf, mime, name: path.basename(p) }));
       } catch (e) {
         this.#log(`图片没传上去（${p}）：${e.message}`);
@@ -270,12 +388,30 @@ export class WebAiWorld {
     this.#dsSave({ chatSessionId: r.chatSessionId, messageId: r.messageId ?? state.messageId ?? null });
     this.#log(`deepseek 直连 ok：${Date.now() - t0}ms，会话 ${r.chatSessionId}，图 ${refIds.length}`);
     return {
-      site: siteId,
-      name: 'DeepSeek 网页版',
+      site: "deepseek",
+      name: "DeepSeek 网页版",
       text: r.text,
       think: r.think,
       seconds: Math.round((Date.now() - t0) / 100) / 10,
     };
+  }
+
+  async #askApi(siteId, question, images, timeoutMs, extra) {
+    let auth = this.#loadAuth();
+    let refreshed = !auth;
+    if (!auth) auth = await this.#authViaBrowser(siteId);
+    try {
+      return await this.#dsAsk(auth, question, images, timeoutMs, extra);
+    } catch (e) {
+      const expired = /登录已失效|未登录|401|403/.test(e.message || '');
+      if (!refreshed && expired) {
+        this.#log('凭证过期，用浏览器重取一次');
+        this.#authForget();
+        auth = await this.#authViaBrowser(siteId);
+        return await this.#dsAsk(auth, question, images, timeoutMs, extra);
+      }
+      throw e;
+    }
   }
 
   async sites({ probe = false } = {}) {
@@ -447,6 +583,36 @@ export class WebAiWorld {
             'x-suffix': 's',
             'x-hot': true,
           },
+          [`worlds.${ID}.idleShutdownSec`]: {
+            type: 'integer',
+            title: isEn ? 'Close browser after' : '闲置多久关浏览器',
+            description: isEn
+              ? 'Shut the dedicated Edge down after this many idle seconds. 0 keeps it running.'
+              : '多久没人用就把专属 Edge 关掉，省内存。填 0 表示一直开着。',
+            minimum: 0,
+            maximum: 3600,
+            'x-suffix': 's',
+            'x-hot': true,
+          },
+          [`worlds.${ID}.cacheMinutes`]: {
+            type: 'integer',
+            title: isEn ? 'Answer cache' : '答案缓存',
+            description: isEn
+              ? 'Reuse an answer for the same question within this many minutes. 0 disables.'
+              : '同一个问题这么多分钟内直接复用上次答案。填 0 表示不缓存。',
+            minimum: 0,
+            maximum: 1440,
+            'x-suffix': 'min',
+            'x-hot': true,
+          },
+          [`worlds.${ID}.autoFallback`]: {
+            type: 'boolean',
+            title: isEn ? 'Fall back to other sites' : '自动换站点',
+            description: isEn
+              ? 'If the chosen site fails, try the others before giving up.'
+              : '选的站点答不上来（掉登录/超时）就依次问剩下的站点。',
+            'x-hot': true,
+          },
         },
       },
     };
@@ -470,7 +636,8 @@ export class WebAiWorld {
       case 'logout': {
         const id = this.siteId(list[0]);
         const r = await this.#engine().logout(id);
-        if (id === 'deepseek') this.#dsForget();
+        if (id === 'deepseek') { this.#dsForget(); this.#authForget(); }
+        this.#cacheClear();
         return { ok: true, ...r };
       }
       case 'setDefault': {
@@ -490,6 +657,7 @@ export class WebAiWorld {
       case 'clearHistory':
         this.history = [];
         this.#saveHistory();
+        this.#cacheClear();
         return { ok: true };
       case 'closeBrowser': {
         await this.stop();
@@ -511,6 +679,9 @@ export class WebAiWorld {
       headless: this.#bool('headless'),
       browserOpen: Boolean(this.engine?.browser),
       timeoutSec: this.#num('askTimeoutSec', 20, 600),
+      idleSec: this.#num('idleShutdownSec', 0, 3600),
+      cacheMinutes: this.#num('cacheMinutes', 0, 1440),
+      autoFallback: this.#bool('autoFallback'),
       sites: SITE_LIST.map((id) => ({ id, name: SITES[id].name })),
       lastError: this.lastError,
       historyCount: this.history.length,

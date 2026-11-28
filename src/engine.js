@@ -24,7 +24,7 @@ const CANDIDATE_SEL = [
 const LOGIN_WALL = /扫码登录|发送验证码|手机号登录|密码登录|请先登录|登录后|Log in to continue|Sign in to continue/i;
 
 export class Engine {
-  constructor({ profileDir, port = 9411, headless = true, log }) {
+  constructor({ profileDir, port = 9411, headless = true, idleMs = 0, log }) {
     this.profileDir = profileDir;
     this.port = port;
     this.wantHeadless = headless;
@@ -32,6 +32,8 @@ export class Engine {
     this.browser = null;
     this.headed = null;
     this.tabs = new Map();
+    this.idleMs = idleMs;
+    this.idleTimer = null;
   }
 
   async currentMode() {
@@ -43,22 +45,43 @@ export class Engine {
     const want = headless ?? this.wantHeadless;
     const mode = await this.currentMode();
     // 浏览器开着就别动：有窗的时候可能正在让用户扫码登录，切模式会把窗口关掉。
-    if (mode !== null) return this.browser;
+    if (mode !== null) {
+      this.touch();
+      return this.browser;
+    }
     const browser = new Browser({ profileDir: this.profileDir, port: this.port, headless: want });
     await browser.launch();
     this.browser = browser;
     this.headed = !want;
     this.log(`Edge 起来了(port ${this.port}, ${want ? '无头' : '有窗'})`);
+    this.touch();
     return browser;
   }
 
   async shutdown() {
+    this.clearIdle();
     this.tabs.clear();
     this.probe = null;
     if (this.browser) await this.browser.close();
     this.browser = null;
     this.headed = null;
     await sleep(600);
+  }
+
+  /** 记一次活动，重置闲置关闭计时。idleMs <= 0 表示不自动关。 */
+  touch() {
+    if (!this.idleMs || this.idleMs <= 0) return;
+    this.clearIdle();
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      try { this.log?.('闲置太久，关掉专属 Edge'); } catch {}
+      this.shutdown().catch(() => {});
+    }, this.idleMs);
+    if (typeof this.idleTimer?.unref === "function") this.idleTimer.unref();
+  }
+
+  clearIdle() {
+    if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = null; }
   }
 
   async tabFor(siteId) {
@@ -108,6 +131,7 @@ export class Engine {
     if (!site) return { id: siteId, ok: false, loggedIn: null, why: '没有这个站点' };
     const alive = this.browser ? await this.browser.alive() : false;
     if (!alive) return { id: siteId, name: site.name, ok: false, loggedIn: null, why: '浏览器没开' };
+    this.touch();
     let tab = null;
     try {
       tab = fresh ? await this.tabFor(siteId) : await this.browser.openTab('about:blank');
@@ -475,6 +499,7 @@ export class Engine {
     if (!q) throw new Error('问题是空的');
 
     await this.ensure();
+    this.touch();
     const tab = freshChat ? await this.newChat(siteId) : await this.tabFor(siteId);
     await sleep(500);
     const lz = (m) => { try { this.log?.(m); } catch {} };
