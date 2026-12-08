@@ -44,6 +44,19 @@ export const SITES = {
     newChat: 'https://www.kimi.com/',
     loginText: ['登录', '登录以同步历史会话'],
   },
+  qianwen: {
+    id: 'qianwen',
+    name: '千问（通义）',
+    url: 'https://www.qianwen.com/',
+    loginUrl: 'https://www.qianwen.com/',
+    // 千问网页版能先聊，长对话或上传文件才要登录
+    guestOk: true,
+    input: 'div[contenteditable="true"], textarea',
+    answer: '[class*="markdown"], [class*="message-content"], [class*="answer"], [class*="chat-item"]',
+    sendButton: 'button[type="submit"], [class*="send"], [class*="sendBtn"]',
+    newChat: 'https://www.qianwen.com/',
+    loginText: ['登录', '立即登录', '扫码登录', '登录/注册'],
+  },
   chatgpt: {
     id: 'chatgpt',
     name: 'ChatGPT 网页版',

@@ -28,6 +28,10 @@ const ZH = {
   opened: '窗口已打开，登完直接关掉那个页面就行。',
   loggedOutOk: '已清掉这个站点的登录数据。',
   ok: '好',
+  searchOn: '搜索优先：开',
+  searchOff: '搜索优先：关',
+  searchOnMsg: '已开启：要联网的问题会先问外援。',
+  searchOffMsg: '已关闭，不会再优先走外援。',
 };
 
 const EN = {
@@ -53,6 +57,10 @@ const EN = {
   opened: 'Window opened. Close that page when you are done signing in.',
   loggedOutOk: 'Login data for this site cleared.',
   ok: 'ok',
+  searchOn: 'Search first: on',
+  searchOff: 'Search first: off',
+  searchOnMsg: 'On. Fresh-info questions go to this world first.',
+  searchOffMsg: 'Off. It will not be preferred for search.',
 };
 
 const STYLE = `
@@ -91,6 +99,11 @@ export function consolePanel(ctx) {
   const closeBtn = ui.button(tx.closeBrowser, { size: 'sm' });
   bar.append(refreshBtn, closeBtn);
   body.appendChild(bar);
+
+  const prefBar = ui.rowbar();
+  const prefBtn = ui.button(tx.searchOff, { size: 'sm' });
+  prefBar.append(prefBtn);
+  body.appendChild(prefBar);
 
   const notice = ui.msgline('');
   body.appendChild(notice);
@@ -162,6 +175,10 @@ export function consolePanel(ctx) {
     );
   };
 
+  const renderPref = () => {
+    prefBtn.textContent = state.preferForSearch ? tx.searchOn : tx.searchOff;
+  };
+
   const renderSelect = () => {
     siteSelect.replaceChildren();
     for (const site of state.sites) {
@@ -212,8 +229,10 @@ export function consolePanel(ctx) {
       state = {
         enabled: Boolean(s?.enabled),
         defaultSite: s?.defaultSite || '',
+        preferForSearch: Boolean(s?.preferForSearch),
         sites: Array.isArray(s?.sites) ? s.sites.map((it) => ({ ...it, loggedIn: undefined })) : [],
       };
+      renderPref();
       renderStats();
       renderSites();
       renderSelect();
@@ -269,6 +288,22 @@ export function consolePanel(ctx) {
       refreshBtn.disabled = false;
     }
   };
+
+  prefBtn.addEventListener('click', async () => {
+    prefBtn.disabled = true;
+    try {
+      const on = !state.preferForSearch;
+      await ctx.invoke('setPrefer', [on]);
+      state.preferForSearch = on;
+      renderPref();
+      say(on ? tx.searchOnMsg : tx.searchOffMsg);
+      ui.toast(on ? tx.searchOnMsg : tx.searchOffMsg);
+    } catch (err) {
+      say(String(err && err.message ? err.message : err), 'bad');
+    } finally {
+      prefBtn.disabled = false;
+    }
+  });
 
   refreshBtn.addEventListener('click', () => void doRefresh());
   closeBtn.addEventListener('click', () => void run(() => ctx.invoke('closeBrowser', []), 'ok', true));

@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-webai",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "type": "module",
   "main": "./src/index.js",
   "exports": {
@@ -21,6 +21,7 @@
     "coopanion",
     "webai",
     "deepseek",
+    "qianwen",
     "doubao",
     "kimi"
   ],
@@ -57,7 +58,7 @@
     "locales": {
       "zh": {
         "displayName": "外援",
-        "description": "拿不准、或者需要看图的时候，去网页端 AI 问一句，把答案带回来。默认 DeepSeek 网页版，可换豆包、Kimi 或自定义站点；登录状态在本页看，点「登录」弹出窗口扫码或收验证码。"
+        "description": "拿不准、或者需要看图的时候，去网页端 AI 问一句，把答案带回来。默认 DeepSeek 网页版，可换千问、豆包、Kimi；登录状态在本页看，点「登录」弹出窗口扫码或收验证码。"
       },
       "en": {
         "displayName": "Web AI Backup",

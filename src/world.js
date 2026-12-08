@@ -10,6 +10,7 @@ import path from 'node:path';
 import { Engine } from './engine.js';
 import { SITES, SITE_IDS } from './sites.js';
 import * as ds from './deepseek.js';
+import { fileURLToPath } from 'node:url';
 
 const ID = 'webai';
 const DEFAULTS = {
@@ -22,7 +23,10 @@ const DEFAULTS = {
   idleShutdownSec: 300,
   cacheMinutes: 10,
   autoFallback: true,
+  preferForSearch: true,
 };
+
+const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
 
 const SITE_LIST = SITE_IDS.filter((id) => SITES[id].enabled !== false);
 
@@ -63,7 +67,10 @@ export class WebAiWorld {
   /* ---------- 配置 ---------- */
 
   #raw(key) {
-    const v = this.cfg?.[key];
+    // 运行期 cfg 给的是短键；持久化写的是 worlds.webai.* 全键，两种都认。
+    const scoped = `worlds.${ID}.${key}`;
+    const own = this.cfg?.[key];
+    const v = own !== undefined && own !== null ? own : this.cfg?.[scoped];
     return v === undefined || v === null ? DEFAULTS[key] : v;
   }
 
@@ -107,7 +114,31 @@ export class WebAiWorld {
   }
 
   envPromptVars() {
-    return null;
+    return {
+      'webai.status': this.#statusLine(),
+      'webai.sites': SITE_LIST.map((id) => SITES[id].name).join(' / '),
+      'webai.searchHint': this.#searchHint(),
+    };
+  }
+
+  /** 环境提示词开头那一行：能不能用、默认问谁、谁已经登录。 */
+  #statusLine() {
+    const cached = this.#sitesCached();
+    const ready = cached.sites.filter((s) => s.loggedIn === true).map((s) => s.name);
+    const at = cached.at ? new Date(cached.at).toLocaleString('zh-CN') : '';
+    return [
+      `状态：${this.enabled ? '可用' : '未启用'}，默认 ${SITES[this.siteId()].name}`,
+      ready.length ? `已登录：${ready.join('、')}` : '已登录：暂无',
+      at ? `上次检查 ${at}` : '还没检查过登录状态',
+    ].join('；');
+  }
+
+  /** 「搜索优先」开关在提示词里的说法。 */
+  #searchHint() {
+    if (!this.#bool('preferForSearch')) {
+      return '「搜索优先」是关着的：需要联网时自己权衡，别默认把每个问题都丢给外援。';
+    }
+    return '「搜索优先」已开启：凡是需要最新信息、时效性事实、联网检索的问题（今天发生了什么、某个数现在是多少、谁最近发布了什么），先调 webai_ask 并带 search=true，拿到答案再自己组织语言。';
   }
 
   #engine() {
@@ -382,6 +413,7 @@ export class WebAiWorld {
       chatSessionId: state.chatSessionId,
       parentMessageId: state.messageId,
       images: refIds,
+      search: extra.search === undefined ? this.#bool('preferForSearch') : Boolean(extra.search),
       timeoutMs,
       onEvent: extra.onEvent,
     });
@@ -483,7 +515,7 @@ export class WebAiWorld {
       {
         name: 'webai_ask',
         description: [
-          '把一个问题转给网页端 AI（DeepSeek / 豆包 / Kimi 的网页版），等它回答完再把答案原样拿回来。',
+          '把一个问题转给网页端 AI（DeepSeek / 千问 / 豆包 / Kimi 的网页版），等它回答完再把答案原样拿回来。',
           '只在你自己答不上来、或者用户给的图你读不准的时候用：先在心里过一遍「我真不会吗」，不要拿常识题去骚扰外援。',
           '调用时把 reason 写清楚：为什么问、你卡在哪。图片给本地绝对路径，会替你上传到那个站点的对话框。',
           '它是网页自动化，可能慢（十几秒到两分钟）也会因为没登录而失败；失败了就把「需要登录」照实告诉用户，别编答案。',
@@ -496,6 +528,10 @@ export class WebAiWorld {
             question: { type: 'string', description: '要问的话。写完整、带上背景，网页端拿不到你们的聊天上下文。' },
             reason: { type: 'string', description: '为什么需要外援：你卡在哪、用户的图你看不懂什么。' },
             site: { type: 'string', enum: SITE_LIST, description: `用哪个站点，默认 ${this.#str('defaultSite')}。` },
+            search: {
+              type: 'boolean',
+              description: '让站点走联网检索（DeepSeek 支持）。不填就跟「搜索优先用外援」开关一致。',
+            },
             images: {
               type: 'array',
               items: { type: 'string' },
@@ -513,7 +549,10 @@ export class WebAiWorld {
             .slice(0, 4)
             .map((p) => p.trim());
           try {
-            const r = await this.ask(args?.site, question, images, { reason: args?.reason });
+            const r = await this.ask(args?.site, question, images, {
+              reason: args?.reason,
+              search: typeof args?.search === 'boolean' ? args.search : undefined,
+            });
             return `[外援·${r.name}] ${r.seconds} 秒\n${r.text}`;
           } catch (e) {
             const needLogin = e.code === 'NEEDS_LOGIN';
@@ -563,6 +602,20 @@ export class WebAiWorld {
       panels: [
         { id: 'console', title: t.panelTitle, description: t.panelDesc, getMethods: ['state', 'history'] },
       ],
+      promptDocs: [
+        {
+          key: `worlds.${ID}.envPrompt`,
+          title: t.promptDocTitle,
+          description: t.promptDocDesc,
+          path: ENV_PROMPT_FILE,
+          role: 'envPrompt',
+          vars: [
+            { name: 'webai.status', description: '可用性、默认站点、已登录站点' },
+            { name: 'webai.sites', description: '可选站点列表' },
+            { name: 'webai.searchHint', description: '「搜索优先」开关带来的行为提示' },
+          ],
+        },
+      ],
       config: [this.#configGroup(language)],
       invoke: (panel, method, args) => this.invoke(panel, method, args),
     };
@@ -581,6 +634,14 @@ export class WebAiWorld {
             type: 'boolean',
             title: isEn ? 'Enable' : '启用',
             description: isEn ? 'Give the pet the webai_ask tool.' : '把 webai_ask 工具交给桌宠。',
+            'x-hot': true,
+          },
+          [`worlds.${ID}.preferForSearch`]: {
+            type: 'boolean',
+            title: isEn ? 'Prefer me for search' : '搜索优先用外援',
+            description: isEn
+              ? 'When she needs fresh info from the web, ask this world first (with site search on).'
+              : '需要联网查最新信息时，优先问外援（用站点的联网检索），而不是先自己猜。',
             'x-hot': true,
           },
           [`worlds.${ID}.defaultSite`]: {
@@ -682,6 +743,11 @@ export class WebAiWorld {
         await this.ctx?.persist?.({ [`worlds.${ID}.defaultSite`]: id });
         return { ok: true, defaultSite: id };
       }
+      case 'setPrefer': {
+        const on = Boolean(list[0]);
+        await this.ctx?.persist?.({ [`worlds.${ID}.preferForSearch`]: on });
+        return { ok: true, preferForSearch: on };
+      }
       case 'ask': {
         const id = this.siteId(list[0]);
         const question = String(list[1] || '').trim();
@@ -719,6 +785,7 @@ export class WebAiWorld {
       idleSec: this.#num('idleShutdownSec', 0, 3600),
       cacheMinutes: this.#num('cacheMinutes', 0, 1440),
       autoFallback: this.#bool('autoFallback'),
+      preferForSearch: this.#bool('preferForSearch'),
       sitesCheckedAt: this.#sitesCached().at,
       sites: SITE_LIST.map((id) => ({ id, name: SITES[id].name })),
       lastError: this.lastError,
