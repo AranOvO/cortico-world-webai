@@ -61,6 +61,9 @@ export class WebAiWorld {
     this.queue = Promise.resolve();
     this.lastError = null;
     this.historyFile = ctx?.dataDir ? path.join(ctx.dataDir, 'history.json') : null;
+    this.probeTimer = null;
+    this.probedOnStart = false;
+    this.usedOnce = false;
     this.history = this.#loadHistory();
   }
 
@@ -104,9 +107,35 @@ export class WebAiWorld {
 
   /* ---------- 生命周期 ---------- */
 
-  async start() {}
+  async start() {
+    // 启动后自动探一次登录状态：否则重启之后面板一直显示「没开浏览器 / 没查过」。
+    // 延迟一点，避免和 core 启动抢资源；不阻塞 start()，失败只记日志。
+    if (this.enabled) this.#kickProbe('启动');
+  }
+
+  /** 延迟探一次站点状态；启动一次、第一次真正用过之后再一次。 */
+  #kickProbe(reason, delayMs = 12000) {
+    if (!this.enabled) return;
+    if (reason === '启动') {
+      if (this.probedOnStart) return;
+      this.probedOnStart = true;
+    }
+    if (this.probeTimer) return;
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = null;
+      if (!this.enabled) return;
+      this.#sitesProbe()
+        .then(() => this.#log('已自动刷新站点状态（' + reason + '）'))
+        .catch((e) => this.#log('自动刷新失败：' + (e && e.message ? e.message : e)));
+    }, delayMs);
+    if (typeof this.probeTimer.unref === 'function') this.probeTimer.unref();
+  }
 
   async stop() {
+    if (this.probeTimer) {
+      clearTimeout(this.probeTimer);
+      this.probeTimer = null;
+    }
     if (this.engine) {
       await this.engine.shutdown().catch(() => {});
       this.engine = null;
@@ -231,6 +260,11 @@ export class WebAiWorld {
           fellBack: attempt !== id,
         });
         this.#saveHistory();
+        if (!this.usedOnce) {
+          this.usedOnce = true;
+          // 真的用过之后再把登录状态刷新一次，让面板反映「刚才那一下是通的」。
+          this.#kickProbe('首次使用', 5000);
+        }
         return attempt === id ? result : { ...result, fellBackFrom: id };
       } catch (e) {
         lastErr = e;
